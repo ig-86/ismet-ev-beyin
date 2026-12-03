@@ -37,7 +37,7 @@ from firebase_admin import credentials, firestore, messaging
 from google.cloud.firestore_v1.base_query import FieldFilter
 from PIL import Image
 
-SURUM = "0.6.1"
+SURUM = "0.6.2"
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("beyin")
 
@@ -292,7 +292,7 @@ def rapor_gonder(sebep="cikis", cevap_verilen=None):
     kapatilabilir = [e for e, _ in t["isiklar"] + t["klimalar"] + t["medya"]]
     DURUM.document("rapor").set({"kapatilabilir": kapatilabilir, "zaman": time.time()})
     liste = lambda k: ", ".join(n for _, n in t[k]) or "yok"  # noqa: E731
-    giris = "İsmet az önce evden çıktı." if sebep == "cikis" else "İsmet evin şu anki durumunu soruyor."
+    giris = "İsmet yarım saat önce evden çıktı." if sebep == "cikis" else "İsmet evin şu anki durumunu soruyor."
     istem = (
         f"[SİSTEM NOTU — bu mesajı İsmet yazmadı; ona doğrudan, telefonda konuşur gibi hitap et] {giris}\n"
         f"Evin durumu:\n- Açık ışıklar: {liste('isiklar')}\n- Çalışan klima/termostat: {liste('klimalar')}\n"
@@ -319,7 +319,7 @@ def rapor_gonder(sebep="cikis", cevap_verilen=None):
     if sebep == "cikis" and sorulacak and AYAR["cikista_ara"] and AYAR["gemini_anahtari"]:
         mesaj["sesli"] = False  # arama zaten sesli anlatacak; uygulama aynı anda okumasın
         ev_mesaji(mesaj)
-        ara("Evden çıkış raporu", f"İsmet az önce evden çıktı. Ona şunu anlat ve sor: {metin}\n"
+        ara("Evden çıkış raporu", f"İsmet yarım saat önce evden çıktı. Ona şunu anlat ve sor: {metin}\n"
             f"Kapatmamı isterse hepsini_kapat aracını çağır; bir kısmını isterse ev_komutu ile sadece onları kapat.")
     else:
         ev_mesaji(mesaj, bildirim={"baslik": "🏠 Ev raporu", "kanal": "genel"})
@@ -865,7 +865,7 @@ def ha_olay_dinleyici():
             # Evden çıkış: 2 dakika boyunca dışarıda kalırsa (GPS sıçramalarını yok say)
             ws.send(json.dumps({"id": ABONELIK_CIKIS, "type": "subscribe_trigger", "trigger": {
                 "platform": "state", "entity_id": AYAR["takip"], "from": "home", "to": "not_home",
-                "for": {"minutes": 5}}}))  # evdeyken GPS sıçraması 2-4 dk sürebiliyor
+                "for": {"minutes": 30}}}))  # kullanıcı isteği: yarım saat dışarıda kalınca ara (GPS sıçramalarını da eler)
             ws.settimeout(None)
             log.info("HA olayları dinleniyor (takip: %s)", AYAR["takip"])
             while True:
