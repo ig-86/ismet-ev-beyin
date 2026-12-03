@@ -37,7 +37,7 @@ from firebase_admin import credentials, firestore, messaging
 from google.cloud.firestore_v1.base_query import FieldFilter
 from PIL import Image
 
-SURUM = "0.5.0"
+SURUM = "0.6.1"
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("beyin")
 
@@ -191,7 +191,15 @@ def ev_mesaji(veri, bildirim=None):
     """Sohbete {kimden:'ev'} mesajı ekler; istenirse telefona bildirim de gönderir."""
     veri = dict(veri)
     veri.update({"kimden": "ev", "zaman": firestore.SERVER_TIMESTAMP, "durum": "tamam"})
+    # Sesli okunacak her mesajı aramadaki sesle (Gemini, erkek) hazırla: yazı hemen gider, ses arkasından gelir.
+    # Telefon sesler/{id}'yi bekler; gelmezse kendi sesiyle okur.
+    ses_yap = bool(veri.get("sesli") and AYAR["gemini_anahtari"] and veri.get("metin")
+                   and len(veri["metin"]) <= SES_AZAMI_KARAKTER)
+    if ses_yap:
+        veri["ses_hazirlaniyor"] = True
     _, ref = MESAJLAR.add(veri)
+    if ses_yap:
+        threading.Thread(target=cevap_sesi, args=(ref.id, veri["metin"]), daemon=True).start()
     if bildirim:
         bildirim_gonder(ref.id, bildirim.get("baslik", "İsmet Ev"), veri.get("metin", ""), bildirim.get("kanal", "genel"))
     return ref.id
@@ -211,9 +219,29 @@ def claude_sor(metin, sohbet="devam"):
         if kayit.get("conversation_id") and time.time() - kayit.get("zaman", 0) < 1800:
             veri["conversation_id"] = kayit["conversation_id"]
     cevap = ha_servis("conversation", "process", veri, cevapli=True)["service_response"]
+    yazi = (cevap.get("response", {}).get("speech", {}).get("plain", {}).get("speech") or "").strip()
+    # HA, Anthropic hatasını normal cevap gibi döndürüyor ("Anthropic API error: ..."); hata olarak ele al
+    if cevap.get("response", {}).get("response_type") == "error" or re.match(r"^\w*\s*API error", yazi, re.IGNORECASE):
+        raise ClaudeHatasi(yazi)
     if sohbet != "ayri" and cevap.get("conversation_id"):
         kayit_ref.set({"conversation_id": cevap["conversation_id"], "zaman": time.time()})
-    return (cevap.get("response", {}).get("speech", {}).get("plain", {}).get("speech") or "").strip() or "(boş cevap)"
+    return yazi or "(boş cevap)"
+
+class ClaudeHatasi(Exception):
+    """Claude'a ulaşılamadı; str() kullanıcıya gösterilecek anlaşılır Türkçe açıklamadır."""
+    def __init__(self, ham):
+        super().__init__(ham)
+        log.error("Claude hatası: %s", ham)
+        if "credit balance" in ham:
+            self.aciklama = ("Claude'un (Anthropic) kredisi bitmiş, bu yüzden cevap veremiyorum. "
+                             "console.anthropic.com → Billing'den kredi yüklenince düzelir.")
+        elif "overloaded" in ham.lower() or "529" in ham:
+            self.aciklama = "Claude şu an çok yoğun, birazdan tekrar dener misin?"
+        else:
+            self.aciklama = "Claude'a şu an ulaşamıyorum (API hatası). Birazdan tekrar dener misin?"
+
+    def __str__(self):
+        return self.aciklama
 
 # ---------------------------------------------------------------- evden çıkış raporu
 def ev_taramasi():
@@ -237,6 +265,28 @@ def ev_taramasi():
             t["kisiler"].append((e, ad(s)))
     return t
 
+def duz_rapor(t):
+    """Claude'a ulaşılamazsa kullanılacak basit rapor."""
+    parcalar = [", ".join(n for _, n in t[k]) for k in ("isiklar", "klimalar", "medya") if t[k]]
+    if not parcalar:
+        return "İsmet abi, evde açık kalan bir şey yok."
+    metin = f"İsmet abi, evde açık kalanlar: {'; '.join(parcalar)}."
+    if t["kisiler"]:
+        return metin + f" Evde {', '.join(n for _, n in t['kisiler'])} var."
+    return metin + " Kapatmamı ister misin?"
+
+# Evdeyken GPS 15-25 m sıçrayıp birkaç dakika "dışarıda" gösterebiliyor; arka arkaya rapor/arama gelmesin
+CIKIS_ARASI_SN = 60 * 60
+_son_cikis = 0.0
+
+def cikis_raporu():
+    global _son_cikis
+    if time.time() - _son_cikis < CIKIS_ARASI_SN:
+        log.info("evden çıkış tekrarı yok sayıldı (son rapordan %d dk geçti)", (time.time() - _son_cikis) // 60)
+        return
+    _son_cikis = time.time()
+    rapor_gonder("cikis")
+
 def rapor_gonder(sebep="cikis", cevap_verilen=None):
     t = ev_taramasi()
     kapatilabilir = [e for e, _ in t["isiklar"] + t["klimalar"] + t["medya"]]
@@ -253,7 +303,11 @@ def rapor_gonder(sebep="cikis", cevap_verilen=None):
         "Evde biri varsa ya da hareket algılandıysa bunu belirt ve ışıkları kapatmayı önerme. "
         "Bu mesajda hiçbir cihazı değiştirme, sadece bilgi ver ve sor."
     )
-    metin = claude_sor(istem, sohbet="yeni")
+    try:
+        metin = claude_sor(istem, sohbet="yeni")
+    except ClaudeHatasi:
+        log.warning("Claude'a ulaşılamadı, rapor düz metinle yazılıyor")
+        metin = duz_rapor(t)
     mesaj = {"metin": metin, "baslik": "🏠 Ev raporu", "sesli": True}
     if cevap_verilen:
         mesaj["cevap_verilen"] = cevap_verilen
@@ -263,6 +317,7 @@ def rapor_gonder(sebep="cikis", cevap_verilen=None):
                              {"etiket": "👍 Kalsın", "komut": "/kalsin"}]
     # Evden çıkışta sorulacak bir şey varsa telefonla ara; yoksa (ya da arama kapalıysa) bildirim yeter
     if sebep == "cikis" and sorulacak and AYAR["cikista_ara"] and AYAR["gemini_anahtari"]:
+        mesaj["sesli"] = False  # arama zaten sesli anlatacak; uygulama aynı anda okumasın
         ev_mesaji(mesaj)
         ara("Evden çıkış raporu", f"İsmet az önce evden çıktı. Ona şunu anlat ve sor: {metin}\n"
             f"Kapatmamı isterse hepsini_kapat aracını çağır; bir kısmını isterse ev_komutu ile sadece onları kapat.")
@@ -402,6 +457,9 @@ def arama_kurulumu(gelen, baglam=None):
         "Siren, alarm ve kilit işleri telefonda yapılamaz; bunların uygulamadan parmak iziyle yapılması gerektiğini söyle. "
         "aramayi_bitir aracını YALNIZCA İsmet açıkça vedalaştıktan sonra (hoşça kal, görüşürüz, kapat gibi), "
         "kısa bir vedadan sonra çağır. Söyleyeceğin şeyi söylemeden ve İsmet'in cevabını duymadan asla çağırma.\n"
+        "Elindeki araçlarla yapamayacağın bir şeye asla söz verme (ör. 'bir daha göndermeyeceğim' deme). "
+        "Evden çıkış aramaları otomatiktir; kapatılmasını isterse Home Assistant'taki İsmet Ev Beyin eklentisinin "
+        "ayarlarından (cikista_ara) kapatılabileceğini söyle.\n"
         "Bir işi bir kez yaptıysan ya da görevi bir kez kurduysan tekrarlama; aynı şeyi tekrar tekrar söyleme. "
         "Anlamsız, yarım ya da senin az önce söylediğin cümleye benzeyen bir şey duyarsan bu büyük ihtimalle "
         "hattaki yankıdır: cevap verme, sessizce bekle."
@@ -729,6 +787,9 @@ def isle(belge):
         else:
             cevap = {"metin": claude_sor(metin)}
         durum = "tamam"
+    except ClaudeHatasi as e:
+        cevap = {"metin": f"⚠️ {e}"}
+        durum = "hata"
     except Exception as e:  # noqa: BLE001 — kullanıcıya her durumda cevap dönülmeli
         log.exception("hata")
         cevap = {"metin": f"⚠️ Bir sorun oldu: {e}"}
@@ -736,14 +797,7 @@ def isle(belge):
     if cevap is not None:
         cevap.setdefault("sesli", bool(veri.get("sesli")))
         cevap["cevap_verilen"] = belge.id
-        # Sesli sorulduysa cevabı aramadaki sesle de hazırla (yazı hemen gider, ses arkasından gelir)
-        ses_yap = bool(cevap.get("sesli") and AYAR["gemini_anahtari"] and cevap.get("metin")
-                       and len(cevap["metin"]) <= SES_AZAMI_KARAKTER)
-        if ses_yap:
-            cevap["ses_hazirlaniyor"] = True
-        cevap_id = ev_mesaji(cevap)
-        if ses_yap:
-            threading.Thread(target=cevap_sesi, args=(cevap_id, cevap["metin"]), daemon=True).start()
+        ev_mesaji(cevap)  # sesliyse aramadaki sesle de hazırlanır (ev_mesaji içinde)
     guncelle = {"durum": durum}
     if veri.get("ses"):
         guncelle["ses"] = firestore.DELETE_FIELD  # ses kaydı Nest'e gitti; sohbet geçmişini şişirmesin
@@ -811,7 +865,7 @@ def ha_olay_dinleyici():
             # Evden çıkış: 2 dakika boyunca dışarıda kalırsa (GPS sıçramalarını yok say)
             ws.send(json.dumps({"id": ABONELIK_CIKIS, "type": "subscribe_trigger", "trigger": {
                 "platform": "state", "entity_id": AYAR["takip"], "from": "home", "to": "not_home",
-                "for": {"minutes": 2}}}))
+                "for": {"minutes": 5}}}))  # evdeyken GPS sıçraması 2-4 dk sürebiliyor
             ws.settimeout(None)
             log.info("HA olayları dinleniyor (takip: %s)", AYAR["takip"])
             while True:
@@ -823,7 +877,7 @@ def ha_olay_dinleyici():
                 elif m["id"] == ABONELIK_GOREV:
                     threading.Thread(target=guvenli, args=(gorev_kur, m["event"].get("data") or {}), daemon=True).start()
                 elif m["id"] == ABONELIK_CIKIS:
-                    threading.Thread(target=guvenli, args=(rapor_gonder, "cikis"), daemon=True).start()
+                    threading.Thread(target=guvenli, args=(cikis_raporu,), daemon=True).start()
         except Exception:  # noqa: BLE001
             log.exception("HA websocket koptu, 10 sn sonra yeniden bağlanılacak")
             time.sleep(10)
