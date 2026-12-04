@@ -37,7 +37,7 @@ from firebase_admin import credentials, firestore, messaging
 from google.cloud.firestore_v1.base_query import FieldFilter
 from PIL import Image
 
-SURUM = "0.6.2"
+SURUM = "0.6.3"
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("beyin")
 
@@ -278,6 +278,42 @@ def duz_rapor(t):
 # Evdeyken GPS 15-25 m sıçrayıp birkaç dakika "dışarıda" gösterebiliyor; arka arkaya rapor/arama gelmesin
 CIKIS_ARASI_SN = 60 * 60
 _son_cikis = 0.0
+
+# Çıkışın 30 dakikasını beyin kendisi sayar. HA'nın "for: 30 dk" tetiği, arada durum bir kez değişince
+# (iş gibi bir bölgeye varınca, GPS bir anlık "evde"ye zıplayınca, websocket yeniden bağlanınca) sıfırlanıp
+# hiç çalışmıyordu. Burada evden çıkınca sayaç başlar; eve dönülürse iptal; süre dolunca evde değilse rapor.
+CIKIS_BEKLEME_SN = 30 * 60
+BELIRSIZ_DURUMLAR = ("unknown", "unavailable", "")
+_cikis_kilit = threading.Lock()
+_cikis_sayac = 0  # her çıkışta artar; eski sayaçlar kendini geçersiz bilir
+
+def evden_cikildi():
+    global _cikis_sayac
+    with _cikis_kilit:
+        _cikis_sayac += 1
+        no = _cikis_sayac
+    log.info("evden çıkış algılandı, %d dk sonra kontrol edilecek", CIKIS_BEKLEME_SN // 60)
+    time.sleep(CIKIS_BEKLEME_SN)
+    # Konum bilinmiyorsa en fazla 1 saat daha 5 dakikada bir tekrar bak
+    for _ in range(13):
+        if no != _cikis_sayac:
+            log.info("eve dönüldüğü için çıkış raporu iptal")
+            return
+        durum = (ha_durum(AYAR["takip"]).get("state") or "").strip()
+        if durum == "home":
+            log.info("30 dk sonra yine evde görünüyor, rapor yok")
+            return
+        if durum not in BELIRSIZ_DURUMLAR:
+            log.info("30 dk'dır evde değil (%s), çıkış raporu hazırlanıyor", durum)
+            cikis_raporu()
+            return
+        time.sleep(5 * 60)
+    log.info("konum 1,5 saattir belirsiz, çıkış raporu gönderilmedi")
+
+def eve_donuldu():
+    global _cikis_sayac
+    with _cikis_kilit:
+        _cikis_sayac += 1
 
 def cikis_raporu():
     global _son_cikis
@@ -849,7 +885,7 @@ def guvenli(f, *args):
         log.exception("%s hatası", f.__name__)
         ev_mesaji({"metin": f"⚠️ Bir sorun oldu: {e}"})
 
-ABONELIK_BILDIRIM, ABONELIK_GOREV, ABONELIK_CIKIS = 1, 2, 3
+ABONELIK_BILDIRIM, ABONELIK_GOREV, ABONELIK_CIKIS, ABONELIK_DONUS = 1, 2, 3, 4
 
 def ha_olay_dinleyici():
     """HA websocket'inde olayları ve evden çıkışı dinler; koparsa yeniden bağlanır."""
@@ -862,10 +898,11 @@ def ha_olay_dinleyici():
                 raise RuntimeError("HA websocket kimlik doğrulaması başarısız")
             ws.send(json.dumps({"id": ABONELIK_BILDIRIM, "type": "subscribe_events", "event_type": "ismet_ev_bildirim"}))
             ws.send(json.dumps({"id": ABONELIK_GOREV, "type": "subscribe_events", "event_type": "ismet_ev_gorev"}))
-            # Evden çıkış: 2 dakika boyunca dışarıda kalırsa (GPS sıçramalarını yok say)
+            # Evden çıkış: "evde"den herhangi bir duruma (dışarıda, iş gibi bölge, bilinmiyor); 30 dakikayı beyin sayar
             ws.send(json.dumps({"id": ABONELIK_CIKIS, "type": "subscribe_trigger", "trigger": {
-                "platform": "state", "entity_id": AYAR["takip"], "from": "home", "to": "not_home",
-                "for": {"minutes": 30}}}))  # kullanıcı isteği: yarım saat dışarıda kalınca ara (GPS sıçramalarını da eler)
+                "platform": "state", "entity_id": AYAR["takip"], "from": "home"}}))
+            ws.send(json.dumps({"id": ABONELIK_DONUS, "type": "subscribe_trigger", "trigger": {
+                "platform": "state", "entity_id": AYAR["takip"], "to": "home"}}))
             ws.settimeout(None)
             log.info("HA olayları dinleniyor (takip: %s)", AYAR["takip"])
             while True:
@@ -877,7 +914,9 @@ def ha_olay_dinleyici():
                 elif m["id"] == ABONELIK_GOREV:
                     threading.Thread(target=guvenli, args=(gorev_kur, m["event"].get("data") or {}), daemon=True).start()
                 elif m["id"] == ABONELIK_CIKIS:
-                    threading.Thread(target=guvenli, args=(cikis_raporu,), daemon=True).start()
+                    threading.Thread(target=guvenli, args=(evden_cikildi,), daemon=True).start()
+                elif m["id"] == ABONELIK_DONUS:
+                    eve_donuldu()
         except Exception:  # noqa: BLE001
             log.exception("HA websocket koptu, 10 sn sonra yeniden bağlanılacak")
             time.sleep(10)
